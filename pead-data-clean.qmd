@@ -1,10 +1,16 @@
 ---
-title: "pead-data-clean"
-format: html
+title: "PEAD pilot: earnings quality and post-earnings drift"
+format:
+  html:
+    embed-resources: true
+    toc: true
 editor: visual
+execute:
+  warning: false
 ---
 
-#Packages :
+# Packages
+
 ```{r}
 #| label: setup
 #| message: false
@@ -14,21 +20,29 @@ library(here)
 library(frenchdata)
 library(tidyquant)
 library(fixest)
+library(knitr)
 ```
 
 ## PEAD Announcement Drift
 
-
-#Running a small version of the project. 5 tickers over 4 periods
+Running a small version (pilot) of the project: 5 tickers over 4 quarters. Every data choice is written down in `DECISIONS.md`.
 
 # Start: Create an R vector of all 5 firms to test
+
 ```{r}
-pilot_tickers <- c("AAPL", "JPM", "WMT", "XOM", "BRK-B") #List of the stocks to run the small test on
-n_quarters <- 4 #4 quarters
+#| label: pilot-config
+pilot <- TRUE #TRUE = small pilot sample, FALSE = full S&P 100 study (not built yet)
+
+pilot_tickers <- c("AAPL", "JPM", "WMT", "XOM", "JNJ") #List of the stocks to run the small test on
+#BRK-B was swapped for JNJ: Berkshire has almost no analyst EPS consensus, so it cannot be sorted into a surprise regime (see DECISIONS.md)
+
+n_quarters <- if (pilot) 4 else 12 #4 quarters in the pilot, 12 in the full study
 ```
 
-#1. Configuration Chunk
-# Create the raw data folder for the 5 firms
+# 1. Configuration Chunk
+
+Create the raw data folder and get the daily Fama-French 3 factors.
+
 ```{r}
 #| label: factors
 dir.create(here("data", "raw"), recursive = TRUE, showWarnings = FALSE)
@@ -40,9 +54,11 @@ dir.create(here("data", "raw"), recursive = TRUE, showWarnings = FALSE)
 ff_path <- here("data", "raw", "ff3_daily.rds")
 #Stores the full file path where the data is saved
 
-if (!file.exists(ff_path)) {
-#Checks whether the ff_path file exists and executes everything within the brackets only if it does NOT exist yet
-  
+refresh_ff <- FALSE #Set to TRUE to download the newest factors again (Ken French updates them monthly)
+
+if (!file.exists(ff_path) || refresh_ff) {
+#Executes everything within the brackets only if the file does NOT exist yet, or if we asked for a refresh
+
   ff_raw <- download_french_data("Fama/French 3 Factors [Daily]") #Downloads the daily FF3 file from Ken French's website
   saveRDS(ff_raw, ff_path) #Saves the download to data/raw/ff3_daily.rds -> prevents redownloading every time the file runs
 }
@@ -53,37 +69,35 @@ ff <- ff_raw$subsets$data[[1]] |> #Gets the downloaded table out of the download
   #The result goes into a pipe chain and is saved as ff
   rename(mkt_rf = `Mkt-RF`, smb = SMB, hml = HML, rf = RF) |>
   #Renames the columns of the imported dataframe
-  
+
   mutate(date = ymd(date), #ymd() turns the date column into a real R date so R can compare and subtract
          across(c(mkt_rf, smb, hml, rf), ~ .x / 100)) |>
   #Ken French reports returns in percent so divide all columns by 100 to work with decimals
-  
+
   arrange(date) |> #Sorts the rows from oldest to newest
   mutate(day_idx = row_number()) #Makes every row a trading day. day_idx is a trading day counter. The dataset only contains days on which the market is open.
 
 max(ff$date) #Prints the latest date in the date column
 summary(ff$mkt_rf) #Prints the min, max etc. of the market excess return to check that the divide-by-100 worked
-
-
 ```
 
-```
-# Sample Dates Chunk
-# Clean the ff dataset to fit the test sample period
+# 2. Sample Dates Chunk
+
+Clean the ff dataset to fit the test sample period.
+
 ```{r}
+#| label: sample-dates
 #Save last date of the sample
 ff_last_date <- max(ff$date)
 
-#Creates safety buffer for the sample end
-sample_end <- ff$date[nrow(ff) - 35] 
+#Creates safety buffer for the sample end: an event needs 30 trading days AFTER it (the drift window), plus a few spare days
+sample_end <- ff$date[nrow(ff) - 35]
 
-#Create the sample start. -12 because roughly 4 quarters
-sample_start <- sample_end - months(if (pilot) 12 else 36)
-
-#Creates the sample start in a way that accounts for last valid day if date doesn't exist in target month
+#Creates the sample start 12 months (pilot) or 36 months (full) before the end.
+#%m-% accounts for the last valid day if the date doesn't exist in the target month
 sample_start <- sample_end %m-% months(if (pilot) 12 else 36)
 
-#Result is the row where th first trading day is on or after sample start
+#Result is the row where the first trading day is on or after sample start
 first_idx <- which(ff$date >= sample_start)[1]
 
 #Price starts 160 days before the first event (first_idx). Estimation window starts at t = -150 which makes this cover it with 10 days to spare
@@ -91,30 +105,221 @@ price_start <- ff$date[first_idx - 160]
 
 c(price_start = price_start, sample_start = sample_start,
   sample_end = sample_end, ff_last = ff_last_date)
-
 ```
-  
 
+# 3. Earnings announcements
 
+The pilot's announcements (EPS and revenue, actual vs. analyst consensus) are in `data/raw/pilot_earnings.csv`, with a source for every row.
 
+```{r}
+#| label: earnings
+earn_raw <- read_csv(here("data", "raw", "pilot_earnings.csv"), show_col_types = FALSE)
 
+stopifnot(all(earn_raw$timing %in% c("BMO", "AMC"))) #Every row needs a known release time
 
+#Event day 0 = the first trading day on which the market can react to the news.
+#Before market open (BMO): the first trading day ON or after the date. After market close (AMC): the first trading day strictly AFTER it
+#(this also handles releases on weekends and holidays)
+day0_of <- function(d, timing) if (timing == "AMC") which(ff$date > d)[1] else which(ff$date >= d)[1]
 
-  
-  
-  
-  
-  
-  
-  
-  
+earn <- earn_raw |>
+  mutate(ann_date = ymd(ann_date)) |>
+  filter(ticker %in% pilot_tickers) |>
+  mutate(day0_idx = map2_dbl(ann_date, timing, day0_of),
+         day0_date = ff$date[day0_idx]) |>
+  filter(!is.na(day0_idx),
+         day0_idx + 30 <= nrow(ff),        #Full drift window: 30 trading days of factor data after day 0
+         ff$date[pmax(day0_idx - 150, 1)] >= price_start) #Full estimation window inside the downloaded prices
 
+earn |> count(ticker) #Should be 4 events per firm
+stopifnot(nrow(earn) == length(pilot_tickers) * n_quarters) #The pilot must not shrink silently
+```
 
-  
+# 4. Stock prices and excess returns
 
+```{r}
+#| label: prices
+prices_path <- here("data", "raw", "pilot_prices.rds")
 
+if (!file.exists(prices_path)) {
+  prices_raw <- tq_get(pilot_tickers, from = price_start, to = ff_last_date + 1) #Daily prices from Yahoo Finance
+  saveRDS(prices_raw, prices_path) #Cache them so every run uses the same data
+}
+prices_raw <- readRDS(prices_path)
 
+rets <- prices_raw |>
+  arrange(symbol, date) |>
+  group_by(symbol) |>
+  mutate(ret = adjusted / lag(adjusted) - 1) |> #Daily return from adjusted prices (includes dividends and splits)
+  ungroup() |>
+  inner_join(ff, by = "date") |> #Attach factors and the trading-day counter
+  mutate(ex_ret = ret - rf) |> #Excess return over the risk-free rate
+  filter(!is.na(ex_ret)) |>
+  rename(ticker = symbol)
+```
 
+# 5. Abnormal returns (FF3 event study)
 
+For each event: estimate FF3 betas over trading days −150 to −20, then abnormal return = excess return − predicted factor return.
 
+```{r}
+#| label: abnormal-returns
+event_window <- function(tk, d0) {
+  r <- rets |> filter(ticker == tk) |> mutate(t = day_idx - d0) #t = trading days relative to day 0
+  est <- r |> filter(t >= -150, t <= -20) #Estimation window
+  fit <- lm(ex_ret ~ mkt_rf + smb + hml, data = est)
+  b <- coef(fit)
+  r |>
+    filter(t >= -5, t <= 30) |>
+    mutate(ar = ex_ret - (b["mkt_rf"] * mkt_rf + b["smb"] * smb + b["hml"] * hml), #Alpha left out: see DECISIONS.md
+           n_est = nrow(est), beta_mkt = b["mkt_rf"]) |>
+    select(t, date, ar, n_est, beta_mkt) #Keep only what the event table needs
+}
 
+ar <- earn |>
+  mutate(path = map2(ticker, day0_idx, event_window)) |>
+  select(ticker, fiscal_qtr, ann_date, path) |>
+  unnest(path)
+
+stopifnot(all(ar$n_est >= 120)) #Every estimation window must have (nearly) all 131 days
+stopifnot(all(count(ar, ticker, ann_date)$n == 36)) #Every event has all 36 days from t = -5 to t = 30
+
+cars <- ar |>
+  group_by(ticker, fiscal_qtr, ann_date) |>
+  summarise(car_0_1  = sum(ar[t >= 0 & t <= 1]),  #Announcement jump
+            car_2_30 = sum(ar[t >= 2 & t <= 30]), #Drift
+            beta_mkt = first(beta_mkt),
+            .groups = "drop")
+```
+
+# 6. Surprises and regimes
+
+```{r}
+#| label: surprises
+winsor <- function(x, p = 0.01) {
+  q <- quantile(x, c(p, 1 - p), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+z <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
+
+events <- earn |>
+  mutate(eps_surp = (eps_actual - eps_consensus) / abs(eps_consensus),          #Surprise scaled by the consensus
+         rev_surp = (rev_actual_musd - rev_consensus_musd) / abs(rev_consensus_musd),
+         eps_z = z(winsor(eps_surp)), #Winsorize at 1%/99%, then standardize
+         rev_z = z(winsor(rev_surp)),
+         regime = case_when(
+           is.na(eps_surp) | is.na(rev_surp) ~ NA_character_, #A missing surprise can't be sorted
+           eps_surp > 0 & rev_surp > 0 ~ "Double beat",
+           eps_surp > 0               ~ "EPS-only beat",
+           rev_surp > 0               ~ "Revenue-only beat",
+           TRUE                       ~ "Double miss"),
+         regime = factor(regime, levels = c("Double beat", "Revenue-only beat", "EPS-only beat", "Double miss")),
+         quarter = quarter(ann_date, with_year = TRUE)) |>
+  left_join(cars, by = c("ticker", "fiscal_qtr", "ann_date"))
+
+events |> count(regime, .drop = FALSE)
+```
+
+# 7. Summary statistics
+
+```{r}
+#| label: sum-stats
+events |>
+  select(`EPS surprise (%)` = eps_surp, `Revenue surprise (%)` = rev_surp,
+         `CAR[0,1] (%)` = car_0_1, `CAR[2,30] (%)` = car_2_30) |>
+  pivot_longer(everything(), names_to = "Variable") |>
+  group_by(Variable) |>
+  summarise(N = sum(!is.na(value)),
+            Mean = mean(value, na.rm = TRUE) * 100, SD = sd(value, na.rm = TRUE) * 100,
+            Min = min(value, na.rm = TRUE) * 100, Median = median(value, na.rm = TRUE) * 100,
+            Max = max(value, na.rm = TRUE) * 100) |>
+  kable(digits = 2, caption = "Table 1. Pilot sample: 5 firms × 4 quarters")
+
+events |>
+  group_by(Regime = regime, .drop = FALSE) |>
+  summarise(N = n(), `Mean CAR[0,1] (%)` = mean(car_0_1) * 100, `Mean CAR[2,30] (%)` = mean(car_2_30) * 100) |>
+  kable(digits = 2, caption = "Table 2. Announcement jump and drift by surprise regime")
+```
+
+# 8. Regressions (rough pilot results)
+
+With 20 events and 4 quarters, standard errors clustered by quarter rest on only 4 clusters, so we report heteroskedasticity-robust (HC1) standard errors and treat every estimate as a feasibility check, not evidence. A regime dummy with only one event fits that event exactly, so its standard error means nothing. Several events also share a day 0 (e.g. Apple after the close and ExxonMobil before the open land on the same day), so the events are not fully independent. Model 4 (size, volatility, sector and quarter fixed effects) needs the full sample.
+
+```{r}
+#| label: regressions
+m1 <- feols(car_2_30 ~ eps_z, data = events, vcov = "hetero")
+m2 <- feols(car_2_30 ~ eps_z + rev_z, data = events, vcov = "hetero")
+m3 <- feols(car_2_30 ~ i(regime, ref = "Double beat"), data = events, vcov = "hetero")
+
+etable(m1, m2, m3, digits = 4, fitstat = ~ n + r2,
+       dict = c(car_2_30 = "CAR[2,30]", eps_z = "EPS surprise (z)", rev_z = "Revenue surprise (z)"),
+       title = "Table 3. Drift on surprises (HC1 robust SEs)")
+
+#Model 2 test of equal slopes (H0: EPS and revenue surprises move the drift equally).
+#Re-written so the coefficient on eps_z IS the difference in slopes: b1*eps + b2*rev = (b1 - b2)*eps + b2*(eps + rev)
+m2_diff <- feols(car_2_30 ~ eps_z + I(eps_z + rev_z), data = events, vcov = "hetero")
+coeftable(m2_diff)["eps_z", , drop = FALSE] #Estimate = EPS slope minus revenue slope, with its t-test
+```
+
+# 9. Figures: cumulative abnormal returns
+
+17 of the 20 pilot events are double beats, so the regime split has almost no variation. Figure 1 therefore splits events at the median EPS surprise (10 vs. 10); Figure 2 shows the regimes, with bands only for groups of at least 5 events.
+
+```{r}
+#| label: car-paths
+car_paths <- ar |>
+  left_join(events |> select(ticker, fiscal_qtr, ann_date, regime, eps_surp),
+            by = c("ticker", "fiscal_qtr", "ann_date")) |>
+  arrange(ticker, ann_date, t) |>
+  group_by(ticker, ann_date) |>
+  mutate(car = cumsum(ar)) |> #CAR cumulated from t = -5
+  ungroup() |>
+  mutate(eps_group = if_else(eps_surp > median(events$eps_surp), "Large EPS surprise", "Small EPS surprise"))
+
+#Mean CAR path per group with a t-based 95% band (none for groups smaller than min_n)
+mean_path <- function(df, group, min_n = 5) {
+  df |>
+    group_by(group = {{ group }}, t) |>
+    summarise(n = n(), mean_car = mean(car), se = sd(car) / sqrt(n), .groups = "drop") |>
+    mutate(crit = if_else(n >= min_n, qt(0.975, n - 1), NA_real_),
+           lo = mean_car - crit * se, hi = mean_car + crit * se,
+           group = paste0(group, " (n = ", n, ")"))
+}
+
+plot_path <- function(path, title) {
+  ggplot(path, aes(t, mean_car * 100, colour = group, fill = group)) +
+    geom_hline(yintercept = 0, colour = "grey60") +
+    geom_vline(xintercept = c(0, 2), linetype = "dashed", colour = "grey60") +
+    geom_ribbon(aes(ymin = lo * 100, ymax = hi * 100), alpha = 0.15, colour = NA) +
+    geom_line(linewidth = 0.9) +
+    labs(x = "Trading days relative to the announcement", y = "Mean CAR (%)", colour = NULL, fill = NULL,
+         title = title,
+         subtitle = "Cumulated from t = -5. Dashed lines: announcement (t = 0) and start of the drift window (t = 2).\nBands: 95% CI (t-based, events treated as independent), only for groups of 5 or more.") +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "bottom")
+}
+dir.create(here("output"), showWarnings = FALSE)
+```
+
+```{r}
+#| label: fig-eps
+#| fig-width: 8
+#| fig-height: 5
+plot_path(mean_path(car_paths, eps_group), "Figure 1. Abnormal returns after large vs. small EPS surprises (pilot)")
+ggsave(here("output", "fig1_car_by_eps_surprise.png"), width = 8, height = 5, dpi = 200, bg = "white")
+```
+
+```{r}
+#| label: fig-regime
+#| fig-width: 8
+#| fig-height: 5
+plot_path(mean_path(car_paths, regime), "Figure 2. Abnormal returns by surprise regime (pilot)")
+ggsave(here("output", "fig2_car_by_regime.png"), width = 8, height = 5, dpi = 200, bg = "white")
+```
+
+```{r}
+#| label: save-output
+#| include: false
+dir.create(here("output"), showWarnings = FALSE)
+write_csv(events, here("output", "pilot_events.csv")) #One row per event: surprises, regime, CARs
+```
